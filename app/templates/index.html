@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>视频任务管理</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdn.jsdelivr.net/npm/font-awesome@4.7.0/css/font-awesome.min.css" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        primary: '#3b82f6',
+                        secondary: '#64748b',
+                        accent: '#10b981',
+                        dark: '#1e293b',
+                        light: '#f8fafc'
+                    },
+                    fontFamily: {
+                        sans: ['Inter', 'system-ui', 'sans-serif']
+                    }
+                }
+            }
+        }
+    </script>
+    <style type="text/tailwindcss">
+        @layer utilities {
+            .content-auto {
+                content-visibility: auto;
+            }
+            .text-shadow {
+                text-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            }
+            .transition-all-300 {
+                transition: all 300ms ease-in-out;
+            }
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen font-sans">
+    <!-- 导航栏 -->
+    <header class="bg-primary text-white shadow-md">
+        <div class="container mx-auto px-4 py-4 flex justify-between items-center">
+            <div class="flex items-center space-x-2">
+                <i class="fa fa-film text-2xl"></i>
+                <h1 class="text-xl font-bold">视频任务管理</h1>
+            </div>
+            <div class="text-sm opacity-90">
+                当前时间: <span id="current-time"></span>
+            </div>
+        </div>
+    </header>
+
+    <!-- 主内容区 -->
+    <main class="container mx-auto px-4 py-8">
+        <!-- 日期和文件夹选择器 -->
+        <section class="mb-8">
+            <div class="bg-white rounded-lg shadow-md p-6">
+                <h2 class="text-lg font-semibold mb-4 text-dark">日期和文件夹选择</h2>
+                <div class="flex flex-wrap gap-4 items-center">
+                    <div class="flex-1 min-w-[200px]">
+                        <label for="date-select" class="block text-sm font-medium text-gray-700 mb-1">选择日期</label>
+                        <select id="date-select" class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent">
+                            <!-- 日期选项将通过JS动态添加 -->
+                        </select>
+                    </div>
+                    <div class="flex-1 min-w-[200px]">
+                        <label for="folder-select" class="block text-sm font-medium text-gray-700 mb-1">选择文件夹</label>
+                        <select id="folder-select" class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent">
+                            <!-- 文件夹选项将通过JS动态添加 -->
+                        </select>
+                    </div>
+                    <div>
+                        <button id="refresh-btn" class="px-4 py-2 bg-primary text-white rounded-md hover:bg-primary/90 transition-all-300 flex items-center gap-2">
+                            <i class="fa fa-refresh"></i>
+                            <span>刷新数据</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 视频和主题内容 -->
+        <section class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <!-- 视频播放器 -->
+            <div class="lg:col-span-2">
+                <div class="bg-white rounded-lg shadow-md overflow-hidden">
+                    <div class="p-4 border-b border-gray-200">
+                        <h2 class="text-lg font-semibold text-dark">视频预览</h2>
+                    </div>
+                    <div class="p-4">
+                        <div id="video-container" class="aspect-video bg-gray-100 rounded-md flex items-center justify-center">
+                            <div id="video-loading" class="text-center p-8">
+                                <i class="fa fa-spinner fa-spin text-3xl text-gray-400 mb-2"></i>
+                                <p class="text-gray-500">加载视频中...</p>
+                            </div>
+                            <div id="video-not-found" class="text-center p-8 hidden">
+                                <i class="fa fa-video-camera text-3xl text-gray-400 mb-2"></i>
+                                <p class="text-gray-500">视频文件不存在</p>
+                            </div>
+                            <video id="video-player" class="w-full h-full hidden" controls poster="">
+                                <source src="" type="video/mp4">
+                                您的浏览器不支持视频播放。
+                            </video>
+                        </div>
+                        <div class="mt-4 flex justify-end">
+                            <a id="download-link" href="" class="px-4 py-2 bg-accent text-white rounded-md hover:bg-accent/90 transition-all-300 flex items-center gap-2 hidden">
+                                <i class="fa fa-download"></i>
+                                <span>下载视频</span>
+                            </a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 主题内容 -->
+            <div class="lg:col-span-1">
+                <div class="bg-white rounded-lg shadow-md overflow-hidden">
+                    <div class="p-4 border-b border-gray-200">
+                        <h2 class="text-lg font-semibold text-dark">主题内容</h2>
+                    </div>
+                    <div class="p-4">
+                        <div id="subject-loading" class="flex items-center justify-center h-64 text-gray-400">
+                            <i class="fa fa-spinner fa-spin text-3xl"></i>
+                        </div>
+                        <div id="subject-not-found" class="flex items-center justify-center h-64 text-gray-400 hidden">
+                            <i class="fa fa-file-text-o text-3xl"></i>
+                            <span class="ml-2">主题文件不存在</span>
+                        </div>
+                        <div id="subject-content" class="hidden">
+                            <div class="bg-gray-50 p-4 rounded-md border border-gray-200 mb-4 min-h-[200px] whitespace-pre-wrap">
+                                <!-- 主题内容将通过JS动态添加 -->
+                            </div>
+                            <div class="flex justify-end">
+                                <button id="copy-btn" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300 transition-all-300 flex items-center gap-2">
+                                    <i class="fa fa-copy"></i>
+                                    <span>复制内容</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 系统信息 -->
+        <section class="mt-8">
+            <div class="bg-white rounded-lg shadow-md p-6">
+                <h2 class="text-lg font-semibold mb-4 text-dark">系统信息</h2>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                        <p class="text-sm text-gray-600 mb-1">当前日期: <span id="current-date-display"></span></p>
+                        <p class="text-sm text-gray-600 mb-1">视频状态: <span id="video-status"></span></p>
+                        <p class="text-sm text-gray-600 mb-1">主题状态: <span id="subject-status"></span></p>
+                    </div>
+                    <div>
+                        <p class="text-sm text-gray-600 mb-1">任务目录: <span class="text-xs truncate">storage/tasks</span></p>
+                        <p class="text-sm text-gray-600 mb-1">支持格式: MP4 视频文件</p>
+                        <p class="text-sm text-gray-600 mb-1">最后更新: <span id="last-updated"></span></p>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <!-- 页脚 -->
+    <footer class="bg-dark text-white mt-12 py-6">
+        <div class="container mx-auto px-4 text-center">
+            <p class="text-sm opacity-80">© 2026 视频任务管理系统</p>
+        </div>
+    </footer>
+
+    <!-- 提示框 -->
+    <div id="toast" class="fixed top-4 right-4 px-4 py-3 rounded-md shadow-lg transform translate-x-full transition-transform duration-300 flex items-center gap-2">
+        <i class="fa fa-check-circle text-white"></i>
+        <span class="text-white"></span>
+    </div>
+
+    <script>
+        // 全局变量
+        let currentDate = '{{ current_date }}';
+        let currentFolder = null;
+
+        // 初始化页面
+        document.addEventListener('DOMContentLoaded', function() {
+            updateCurrentTime();
+            setInterval(updateCurrentTime, 1000);
+            loadTaskData();
+            setupEventListeners();
+        });
+
+        // 更新当前时间
+        function updateCurrentTime() {
+            const now = new Date();
+            const timeString = now.toLocaleString('zh-CN');
+            document.getElementById('current-time').textContent = timeString;
+        }
+
+        // 设置事件监听器
+        function setupEventListeners() {
+            // 刷新按钮
+            document.getElementById('refresh-btn').addEventListener('click', loadTaskData);
+            
+            // 日期选择器
+            document.getElementById('date-select').addEventListener('change', function() {
+                currentDate = this.value;
+                currentFolder = null; // 重置文件夹选择
+                loadTaskData();
+            });
+            
+            // 文件夹选择器
+            document.getElementById('folder-select').addEventListener('change', function() {
+                currentFolder = this.value;
+                loadTaskData();
+            });
+            
+            // 复制按钮
+            document.getElementById('copy-btn').addEventListener('click', copySubjectContent);
+        }
+
+        // 加载任务数据
+        function loadTaskData() {
+            showLoadingState();
+            
+            let url = `/web-video/get_task_data?date=${currentDate}`;
+            if (currentFolder) {
+                url += `&folder=${currentFolder}`;
+            }
+            
+            fetch(url)
+                .then(response => response.json())
+                .then(data => {
+                    console.log('从后端获取的数据:', data);
+                    console.log('date_to_folders:', data.date_to_folders);
+                    console.log('当前日期:', currentDate);
+                    console.log('当前日期的文件夹:', data.date_to_folders ? data.date_to_folders[currentDate] : '不存在');
+                    updateDateSelector(data.date_folders);
+                    updateFolderSelector(data.date_to_folders, currentDate, data.folder);
+                    updateVideoPlayer(data);
+                    updateSubjectContent(data);
+                    updateSystemInfo(data);
+                    hideLoadingState();
+                    showToast('数据加载成功');
+                })
+                .catch(error => {
+                    console.error('加载数据失败:', error);
+                    hideLoadingState();
+                    showToast('数据加载失败', 'error');
+                });
+        }
+
+        // 更新日期选择器
+        function updateDateSelector(dateFolders) {
+            const select = document.getElementById('date-select');
+            select.innerHTML = '';
+            
+            dateFolders.forEach(date => {
+                const option = document.createElement('option');
+                option.value = date;
+                option.textContent = formatDate(date);
+                if (date === currentDate) {
+                    option.selected = true;
+                }
+                select.appendChild(option);
+            });
+        }
+
+        // 更新文件夹选择器
+        function updateFolderSelector(dateToFolders, currentDate, currentFolder) {
+            const select = document.getElementById('folder-select');
+            select.innerHTML = '';
+            
+            if (dateToFolders && dateToFolders[currentDate]) {
+                dateToFolders[currentDate].forEach(folder => {
+                    const option = document.createElement('option');
+                    option.value = folder;
+                    option.textContent = formatFolderName(folder);
+                    if (folder === currentFolder) {
+                        option.selected = true;
+                    }
+                    select.appendChild(option);
+                });
+            } else {
+                const option = document.createElement('option');
+                option.value = '';
+                option.textContent = '无可用文件夹';
+                select.appendChild(option);
+            }
+        }
+
+        // 格式化日期
+        function formatDate(dateStr) {
+            const year = dateStr.substring(0, 4);
+            const month = dateStr.substring(4, 6);
+            const day = dateStr.substring(6, 8);
+            return `${year}-${month}-${day}`;
+        }
+
+        // 格式化文件夹名
+        function formatFolderName(folderStr) {
+            if (folderStr.length >= 14) {
+                const year = folderStr.substring(0, 4);
+                const month = folderStr.substring(4, 6);
+                const day = folderStr.substring(6, 8);
+                const hour = folderStr.substring(8, 10);
+                const minute = folderStr.substring(10, 12);
+                const second = folderStr.substring(12, 14);
+                return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
+            }
+            return folderStr;
+        }
+
+        // 更新视频播放器
+        function updateVideoPlayer(data) {
+            const videoContainer = document.getElementById('video-container');
+            const videoLoading = document.getElementById('video-loading');
+            const videoNotFound = document.getElementById('video-not-found');
+            const videoPlayer = document.getElementById('video-player');
+            const downloadLink = document.getElementById('download-link');
+            
+            if (data.video_exists) {
+                videoLoading.classList.add('hidden');
+                videoNotFound.classList.add('hidden');
+                videoPlayer.classList.remove('hidden');
+                
+                let videoUrl = `/web-video/download_video?date=${data.date}`;
+                if (data.folder) {
+                    videoUrl += `&folder=${data.folder}`;
+                }
+                
+                videoPlayer.src = videoUrl;
+                
+                downloadLink.classList.remove('hidden');
+                downloadLink.href = videoUrl;
+            } else {
+                videoLoading.classList.add('hidden');
+                videoNotFound.classList.remove('hidden');
+                videoPlayer.classList.add('hidden');
+                downloadLink.classList.add('hidden');
+            }
+        }
+
+        // 更新主题内容
+        function updateSubjectContent(data) {
+            const subjectLoading = document.getElementById('subject-loading');
+            const subjectNotFound = document.getElementById('subject-not-found');
+            const subjectContent = document.getElementById('subject-content');
+            const contentDiv = subjectContent.querySelector('div');
+            
+            if (data.subject_exists) {
+                subjectLoading.classList.add('hidden');
+                subjectNotFound.classList.add('hidden');
+                subjectContent.classList.remove('hidden');
+                contentDiv.textContent = data.subject_content;
+            } else {
+                subjectLoading.classList.add('hidden');
+                subjectNotFound.classList.remove('hidden');
+                subjectContent.classList.add('hidden');
+            }
+        }
+
+        // 更新系统信息
+        function updateSystemInfo(data) {
+            document.getElementById('current-date-display').textContent = formatDate(data.date);
+            document.getElementById('video-status').textContent = data.video_exists ? '✅ 存在' : '❌ 不存在';
+            document.getElementById('subject-status').textContent = data.subject_exists ? '✅ 存在' : '❌ 不存在';
+            document.getElementById('last-updated').textContent = new Date().toLocaleString('zh-CN');
+        }
+
+        // 显示加载状态
+        function showLoadingState() {
+            // 显示加载动画
+            document.getElementById('video-loading').classList.remove('hidden');
+            document.getElementById('video-not-found').classList.add('hidden');
+            document.getElementById('video-player').classList.add('hidden');
+            document.getElementById('subject-loading').classList.remove('hidden');
+            document.getElementById('subject-not-found').classList.add('hidden');
+            document.getElementById('subject-content').classList.add('hidden');
+        }
+
+        // 隐藏加载状态
+        function hideLoadingState() {
+            // 隐藏加载动画
+            document.getElementById('video-loading').classList.add('hidden');
+            document.getElementById('subject-loading').classList.add('hidden');
+        }
+
+        // 复制主题内容
+        function copySubjectContent() {
+            const contentDiv = document.querySelector('#subject-content div');
+            const content = contentDiv.textContent;
+            
+            navigator.clipboard.writeText(content)
+                .then(() => {
+                    showToast('内容已复制到剪贴板');
+                })
+                .catch(err => {
+                    console.error('复制失败:', err);
+                    showToast('复制失败', 'error');
+                });
+        }
+
+        // 显示提示框
+        function showToast(message, type = 'success') {
+            const toast = document.getElementById('toast');
+            const icon = toast.querySelector('i');
+            const text = toast.querySelector('span');
+            
+            text.textContent = message;
+            
+            // 设置样式
+            if (type === 'success') {
+                toast.className = 'fixed top-4 right-4 px-4 py-3 rounded-md shadow-lg transform translate-x-0 transition-transform duration-300 flex items-center gap-2 bg-accent';
+                icon.className = 'fa fa-check-circle text-white';
+            } else {
+                toast.className = 'fixed top-4 right-4 px-4 py-3 rounded-md shadow-lg transform translate-x-0 transition-transform duration-300 flex items-center gap-2 bg-red-500';
+                icon.className = 'fa fa-exclamation-circle text-white';
+            }
+            
+            // 3秒后隐藏
+            setTimeout(() => {
+                toast.classList.add('translate-x-full');
+            }, 3000);
+        }
+    </script>
+</body>
+</html>

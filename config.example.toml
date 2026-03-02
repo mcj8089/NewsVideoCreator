@@ -1,0 +1,104 @@
+
+listen_port=50055
+listen_host="0.0.0.0"
+
+[app]
+video_source = "local_index"
+hide_config = true
+pexels_api_keys = [ "",]
+pixabay_api_keys = []
+llm_provider = "doubao"
+pollinations_api_key = ""
+pollinations_base_url = "https://pollinations.ai/api/v1"
+pollinations_model_name = "openai-fast"
+ollama_base_url = ""
+ollama_model_name = ""
+openai_api_key = ""
+openai_base_url = ""
+openai_model_name = "gpt-4o-mini"
+moonshot_api_key = ""
+moonshot_base_url = "https://api.moonshot.cn/v1"
+moonshot_model_name = "moonshot-v1-8k"
+oneapi_api_key = ""
+oneapi_base_url = ""
+oneapi_model_name = ""
+g4f_model_name = "gpt-3.5-turbo"
+azure_api_key = ""
+azure_base_url = ""
+azure_model_name = "gpt-35-turbo"
+azure_api_version = "2024-02-15-preview"
+gemini_api_key = ""
+gemini_model_name = "gemini-1.0-pro"
+qwen_api_key = "改为你的qwen api key"
+qwen_model_name = "qwen3-max-preview"
+deepseek_api_key = ""
+deepseek_base_url = "https://api.deepseek.com"
+deepseek_model_name = "deepseek-chat"
+doubao_api_key = "改为你的doubao api key"
+doubao_base_url = "https://ark.cn-beijing.volces.com/api/v3"
+doubao_model_name = "doubao-seed-1-8-251228"
+modelscope_api_key = ""
+modelscope_base_url = "https://api-inference.modelscope.cn/v1/"
+modelscope_model_name = "Qwen/Qwen3-32B"
+subtitle_provider = "edge"
+endpoint = ""
+material_directory = ""
+enable_redis = false
+redis_host = "localhost"
+redis_port = 6379
+redis_db = 0
+redis_password = ""
+max_concurrent_tasks = 5
+local_video_dir = "C:\\Users\\Admin\\Videos"
+title_duration_adjustment = 0.5
+fetch_method = "random"
+check_horizontal_images = false
+
+[whisper]
+model_size = "medium"
+device = "cpu"
+compute_type = "int8"
+
+[proxy]
+open = false
+host = "127.0.0.1"
+port = 7890
+username = ""
+password = ""
+
+[azure]
+speech_key = ""
+speech_region = ""
+
+[siliconflow]
+api_key = "改为你的siliconflow api key"
+
+[ui]
+hide_log = false
+language = "zh"
+tts_server = "azure-tts-v1"
+voice_name = "zh-CN-YunjianNeural-Male"
+font_name = "MicrosoftYaHeiNormal.ttc"
+text_fore_color = "#FFFFFF"
+font_size = 50
+title_color = "#f9ff35"
+title_font_size = 73
+title_line_height_factor = 1.4
+title_duration_adjustment = 0.5
+title_top_margin = 0.2
+background_type = "custom_image"
+background_file = "storage\\temp\\backgrounds\\background.jpeg"
+background_blur = 0.5
+
+[index]
+index_file = "video_index.json"
+slice_directory = "sliced_videos"
+slice_duration = 6
+
+[sensitive]
+words = "政府,总书记,领导人,习近平,习总书记,习大大"
+
+[youtube]
+max_video_duration = 300
+max_slice_count = 5
+cookie_file = "HSID=AWBvCfPGNQY7lV6S3; SSID=AODzs2ylWgRLbsKz3; APISID=ob4-gO8UTR0vbZYR/AkyCpcVaVGn_GlvPK; SAPISID=_MAL3lgDSFfWLoJ9/A_0ZWvudCtVtk_-vz; __Secure-1PAPISID=_MAL3lgDSFfWLoJ9/A_0ZWvudCtVtk_-vz; __Secure-3PAPISID=_MAL3lgDSFfWLoJ9/A_0ZWvudCtVtk_-vz; VISITOR_INFO1_LIVE=LfElf6mmi44; VISITOR_PRIVACY_METADATA=CgJDThIEGgAgbg%3D%3D; VISITOR_INFO1_LIVE=LfElf6mmi44; VISITOR_PRIVACY_METADATA=CgJDThIEGgAgbg%3D%3D; SID=g.a0005whvJqxaqwPbkoPUdRt5Sm1Ci_fepqsPSqkYqlTsxCLHEWtbAFY_ryB9klufYd9JQX7GPwACgYKAbQSARMSFQHGX2MiBCviI_0E2JqIv9bLor2lfhoVAUF8yKrHcwJn1AQzvKHlJSDeCdfZ0076; __Secure-1PSID=g.a0005whvJqxaqwPbkoPUdRt5Sm1Ci_fepqsPSqkYqlTsxCLHEWtbbLKef8Bnf8AnmoX1NRJwcAACgYKASQSARMSFQHGX2MiyLYdG6WkbzfISRvMr41riRoVAUF8yKq9Sy4yu2wM8UiZxeANod0s0076; __Secure-3PSID=g.a0005whvJqxaqwPbkoPUdRt5Sm1Ci_fepqsPSqkYqlTsxCLHEWtb_xf8gNtGeCPVIBG2bt4ApgACgYKAS8SARMSFQHGX2Mi2FhchHzY1XG7VQN9M4z__xoVAUF8yKo1GS8_4pccWNErETuqlN2o0076; LOGIN_INFO=AFmmF2swRQIhAKfu02pVxxrlcgQ59XFePUxZJfmwT8u7vcCYJ5Wfh-H4AiAcZIbbT-wLMuqrzMc9GgPBdunw173LGVOM7shWvdhkPA:QUQ3MjNmejUwakx2LUVrMGJhcm9qYk5MaHlVZ2w5WW1iR0NadlBWR1V5U2ZLOF91MkprRlhLXzV0RV9CeW5lY3BGSDZWSko4YXlVRFZOUXc2Z0FwNmJGU09vU2FNb2JqY0FBNHRCdkJ2UWNSN1Y1YnFmS3BWc2NCX183R1Z2UXFkbzhZZm5wTnR4VFhfZlprX3BjUkhhdDgtZXl0LXh3TFRn; __Secure-YNID=15.YT=GTT0EQAgklvh9G9mVYksxyTnxhD73Z_ebVJJifxpf-YCL_yB-n7TqsHDsyVU8cn0TLHVnzdTaQRRYDMuqBzQnV7izHl9en5_E6p_sAgH1ODql_35WhbXfJpsgWZp4dDGE7HRe8fo4-PJ5sQ-6vC6I1AiQ_hQHW6dE_CHB0TMib573HLnUZ0t2UMSBqvxSkMjCo5IHWMa0OTEmkMQD_mTA2OAq2mJex3WL7U4fkiFojt7Dqr-jJ-Flzaswt_QFwmKt4IEfz9gl5qgwjdkyfoNLPwvrGAVw5zjIngrSZQ3CrQqL1TP2iRZF7sVJ90q6LACknHUx6_LeAf4X1T5DRzfSg; YSC=d5a5pWC1xhE; PREF=tz=Asia.Shanghai&f5=30000; __Secure-1PSIDTS=sidts-CjUB7I_69J2sM76JjwAQhhGUSIvlxowkeO90RUJfoZcF4igwK2EaRAKvkYMNWewelVilxXYAwxAA; __Secure-3PSIDTS=sidts-CjUB7I_69J2sM76JjwAQhhGUSIvlxowkeO90RUJfoZcF4igwK2EaRAKvkYMNWewelVilxXYAwxAA; __Secure-YNID=15.YT=D6NotK65NgPQVAfnqi7EFqDQmOZtgFS2UYYG6tCYolZtxwhuvfKSK5vf0KYxV0nYPeMZhL6HxAnVXQTeYeWL1nYNdZcpSY4SgrTzymtIFu98o0IA-z_diBDjEbC3z060Ca92IPLc8Ju_-Jl0zBzSz8WEN3nhOXfdHGosgppn_b_2-SqakLZ40OIx2sorfcxfn5M96MOLJYLHjlTzp228A2WGikpZ9O-MNn8jsfReDNzdKZunQ2hYsP25Oq8Q1kznEeTxM8eRfRGEf4b1AgULMW-3GylkPZI7W6Za5-BEG7FXOBYqsd5_hYRQmzvFdbjDxz6jtkGUDlFdnd6OA928Xg; __Secure-ROLLOUT_TOKEN=CJPWp6Skr-SEBhCLi9LMo9GRAxisy5-y_MaSAw%3D%3D; SIDCC=AKEyXzULZOiwMEuAL9gOhh-j1vdK8rg3izSLUf7orTWO3cgRjCwyyv3InuNrsQSZW9M0A1LyCw; __Secure-1PSIDCC=AKEyXzXliDNSvIP5oEMvtUO4pZlAvelgTu-ujKNYmr1C-mTiHLtxPe7_JUCXQZW1Rw5CsYPpYQ; __Secure-3PSIDCC=AKEyXzUZmRc6fvvwbY9zF-tQo0f29RSuQfZG8S5YSbaWgRtgQb-ith6gTRFOTdgnqR8ilEaxnts"

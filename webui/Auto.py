@@ -1,0 +1,1481 @@
+import os
+import platform
+import sys
+import json
+import threading
+from datetime import datetime
+from uuid import uuid4
+from pathlib import Path
+
+# 1. 彻底禁用streamlit所有监控相关功能
+os.environ["STREAMLIT_WATCHER_TYPE"] = "none"
+os.environ["STREAMLIT_SERVER_FILE_WATCHER_TYPE"] = "none"
+os.environ["STREAMLIT_DISABLE_FILE_WATCHING"] = "true"
+os.environ["STREAMLIT_SERVER_WATCH_DIRS"] = ""  # 禁用监控目录
+
+# 2. 修复Windows下asyncio事件循环错误（核心解决RuntimeError: no running event loop）
+if sys.platform == "win32":
+    import asyncio
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+# 3. 提前导入torch并重写__path__（重点！针对torch.classes的路径扫描）
+import torch
+
+# 重写torch主模块的__path__：替换为普通列表，规避自定义类的._path访问
+if hasattr(torch, "__path__"):
+    torch.__path__ = list(torch.__path__)  # 直接转列表，去掉自定义类包装
+
+# 重写torch.classes的__path__（报错日志明确扫描的是这个模块）
+if hasattr(torch, "classes") and hasattr(torch.classes, "__path__"):
+    torch.classes.__path__ = list(torch.classes.__path__)
+
+import streamlit as st
+from loguru import logger
+# 使用moviepy 2.0+的导入方式
+from moviepy.video.io.VideoFileClip import VideoFileClip
+
+# Add the root directory of the project to the system path to allow importing modules from the project
+root_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if root_dir not in sys.path:
+    sys.path.append(root_dir)
+    print("******** sys.path ********")
+    print(sys.path)
+    print("")
+
+from app.config import config
+from app.models.schema import (
+    MaterialInfo,
+    VideoAspect,
+    VideoConcatMode,
+    VideoParams,
+    VideoTransitionMode,
+)
+from app.services import llm, voice
+from app.services import task as tm
+from app.utils import utils
+
+st.set_page_config(
+    page_title="MoneyPrinterTurbo",
+    page_icon="🤖",
+    layout="wide",
+    initial_sidebar_state="auto",
+    menu_items={
+        "Report a bug": "https://github.com/harry0703/MoneyPrinterTurbo/issues",
+        "About": "# MoneyPrinterTurbo\nSimply provide a topic or keyword for a video, and it will "
+        "automatically generate the video copy, video materials, video subtitles, "
+        "and video background music before synthesizing a high-definition short "
+        "video.\n\nhttps://github.com/harry0703/MoneyPrinterTurbo",
+    },
+)
+
+
+streamlit_style = """
+<style>
+h1 {
+    padding-top: 0 !important;
+}
+</style>
+"""
+st.markdown(streamlit_style, unsafe_allow_html=True)
+
+# 定义资源目录
+font_dir = os.path.join(root_dir, "resource", "fonts")
+song_dir = os.path.join(root_dir, "resource", "songs")
+i18n_dir = os.path.join(root_dir, "webui", "i18n")
+config_file = os.path.join(root_dir, "webui", ".streamlit", "webui.toml")
+system_locale = utils.get_system_locale()
+
+
+if "video_subject" not in st.session_state:
+    # 设置默认值为当前时间的最新消息
+    from datetime import datetime
+    now = datetime.now()
+    
+if "video_script" not in st.session_state:
+    st.session_state["video_script"] = ""
+if "video_terms" not in st.session_state:
+    st.session_state["video_terms"] = ""
+
+if "video_event" not in st.session_state:
+    st.session_state["video_event"] = ""
+if "ui_language" not in st.session_state:
+    st.session_state["ui_language"] = config.ui.get("language", system_locale)
+
+# 加载语言文件
+locales = utils.load_locales(i18n_dir)
+
+# 创建一个顶部栏，包含标题和语言选择
+title_col, lang_col = st.columns([3, 1])
+
+with title_col:
+    st.title(f"MoneyPrinterTurbo v{config.project_version}")
+
+with lang_col:
+    display_languages = []
+    selected_index = 0
+    for i, code in enumerate(locales.keys()):
+        display_languages.append(f"{code} - {locales[code].get('Language')}")
+        if code == st.session_state.get("ui_language", ""):
+            selected_index = i
+
+    selected_language = st.selectbox(
+        "Language / 语言",
+        options=display_languages,
+        index=selected_index,
+        key="top_language_selector",
+        label_visibility="collapsed",
+    )
+    if selected_language:
+        code = selected_language.split(" - ")[0].strip()
+        st.session_state["ui_language"] = code
+        config.ui["language"] = code
+
+support_locales = [
+    "zh-CN",
+    "zh-HK",
+    "zh-TW",
+    "de-DE",
+    "en-US",
+    "fr-FR",
+    "vi-VN",
+    "th-TH",
+    "tr-TR",
+]
+
+
+def get_all_fonts():
+    fonts = []
+    for root, dirs, files in os.walk(font_dir):
+        for file in files:
+            if file.endswith(".ttf") or file.endswith(".ttc"):
+                fonts.append(file)
+    fonts.sort()
+    return fonts
+
+
+def get_all_songs():
+    songs = []
+    for root, dirs, files in os.walk(song_dir):
+        for file in files:
+            if file.endswith(".mp3"):
+                songs.append(file)
+    return songs
+
+
+def open_task_folder(task_id):
+    try:
+        sys = platform.system()
+        path = os.path.join(root_dir, "storage", "tasks", task_id)
+        if os.path.exists(path):
+            if sys == "Windows":
+                os.system(f"start {path}")
+            if sys == "Darwin":
+                os.system(f"open {path}")
+    except Exception as e:
+        logger.error(e)
+
+def init_log():
+    logger.remove()
+    _lvl = "DEBUG"
+
+    def format_record(record):
+        # 获取日志记录中的文件全路径
+        file_path = record["file"].path
+        # 将绝对路径转换为相对于项目根目录的路径
+        relative_path = os.path.relpath(file_path, root_dir)
+        # 更新记录中的文件路径
+        record["file"].path = f"./{relative_path}"
+        # 返回修改后的格式字符串
+        # 您可以根据需要调整这里的格式
+        record["message"] = record["message"].replace(root_dir, ".")
+
+        _format = (
+            "<green>{time:%Y-%m-%d %H:%M:%S}</> | "
+            + "<level>{level}</> | "
+            + '"{file.path}:{line}":<blue> {function}</> '
+            + "- <level>{message}</>"
+            + "\n"
+        )
+        return _format
+
+    logger.add(
+        sys.stdout,
+        level=_lvl,
+        format=format_record,
+        colorize=True,
+    )
+
+
+init_log()
+
+locales = utils.load_locales(i18n_dir)
+
+
+def tr(key):
+    loc = locales.get(st.session_state["ui_language"], {})
+    return loc.get("Translation", {}).get(key, key)
+
+
+# 设置默认视频主题（在tr函数定义之后）
+if "video_subject" not in st.session_state:
+    from datetime import datetime
+    now = datetime.now()
+    # 根据当前时间选择时间段
+    hour = now.hour
+    if 0 <= hour < 6:
+        time_period = tr("凌晨")
+    elif 6 <= hour < 12:
+        time_period = tr("早间")
+    elif 12 <= hour < 14:
+        time_period = tr("中午")
+    elif 14 <= hour < 17:
+        time_period = tr("下午")
+    else:
+        time_period = tr("夜间")  # 17:00之后归为夜间
+    # 生成动态标题作为默认值
+    st.session_state["video_subject"] = f"{now.year}年{now.month}月{now.day}日{time_period}\n最新消息"
+
+
+# 创建基础设置折叠框
+if not config.app.get("hide_config", False):
+    with st.expander(tr("Basic Settings"), expanded=False):
+        config_panels = st.columns(3)
+        left_config_panel = config_panels[0]
+        middle_config_panel = config_panels[1]
+        right_config_panel = config_panels[2]
+
+        # 左侧面板 - 日志设置
+        with left_config_panel:
+            # 是否隐藏配置面板
+            hide_config = st.checkbox(
+                tr("Hide Basic Settings"), value=config.app.get("hide_config", False)
+            )
+            config.app["hide_config"] = hide_config
+
+            # 是否禁用日志显示
+            hide_log = st.checkbox(
+                tr("Hide Log"), value=config.ui.get("hide_log", False)
+            )
+            config.ui["hide_log"] = hide_log
+
+        # 中间面板 - LLM 设置
+
+        with middle_config_panel:
+            st.write(tr("LLM Settings"))
+            llm_providers = [
+                "OpenAI",
+                "Moonshot",
+                "Azure",
+                "Qwen",
+                "DeepSeek",
+                "ModelScope",
+                "Gemini",
+                "Ollama",
+                "G4f",
+                "OneAPI",
+                "Cloudflare",
+                "ERNIE",
+                "Pollinations",
+                "Doubao",
+            ]
+            saved_llm_provider = config.app.get("llm_provider", "OpenAI").lower()
+            saved_llm_provider_index = 0
+            for i, provider in enumerate(llm_providers):
+                if provider.lower() == saved_llm_provider:
+                    saved_llm_provider_index = i
+                    break
+
+            llm_provider = st.selectbox(
+                tr("LLM Provider"),
+                options=llm_providers,
+                index=saved_llm_provider_index,
+            )
+            llm_helper = st.container()
+            llm_provider = llm_provider.lower()
+            config.app["llm_provider"] = llm_provider
+
+            llm_api_key = config.app.get(f"{llm_provider}_api_key", "")
+            llm_secret_key = config.app.get(
+                f"{llm_provider}_secret_key", ""
+            )  # only for baidu ernie
+            llm_base_url = config.app.get(f"{llm_provider}_base_url", "")
+            llm_model_name = config.app.get(f"{llm_provider}_model_name", "")
+            llm_account_id = config.app.get(f"{llm_provider}_account_id", "")
+
+            tips = ""
+            if llm_provider == "ollama":
+                if not llm_model_name:
+                    llm_model_name = "qwen:7b"
+                if not llm_base_url:
+                    llm_base_url = "http://localhost:11434/v1"
+
+                with llm_helper:
+                    tips = """
+                            ##### Ollama配置说明
+                            - **API Key**: 随便填写，比如 123
+                            - **Base Url**: 一般为 http://localhost:11434/v1
+                                - 如果 `MoneyPrinterTurbo` 和 `Ollama` **不在同一台机器上**，需要填写 `Ollama` 机器的IP地址
+                                - 如果 `MoneyPrinterTurbo` 是 `Docker` 部署，建议填写 `http://host.docker.internal:11434/v1`
+                            - **Model Name**: 使用 `ollama list` 查看，比如 `qwen:7b`
+                            """
+
+            if llm_provider == "openai":
+                if not llm_model_name:
+                    llm_model_name = "gpt-3.5-turbo"
+                with llm_helper:
+                    tips = """
+                            ##### OpenAI 配置说明
+                            > 需要VPN开启全局流量模式
+                            - **API Key**: [点击到官网申请](https://platform.openai.com/api-keys)
+                            - **Base Url**: 可以留空
+                            - **Model Name**: 填写**有权限**的模型，[点击查看模型列表](https://platform.openai.com/settings/organization/limits)
+                            """
+
+            if llm_provider == "moonshot":
+                if not llm_model_name:
+                    llm_model_name = "moonshot-v1-8k"
+                with llm_helper:
+                    tips = """
+                            ##### Moonshot 配置说明
+                            - **API Key**: [点击到官网申请](https://platform.moonshot.cn/console/api-keys)
+                            - **Base Url**: 固定为 https://api.moonshot.cn/v1
+                            - **Model Name**: 比如 moonshot-v1-8k，[点击查看模型列表](https://platform.moonshot.cn/docs/intro#%E6%A8%A1%E5%9E%8B%E5%88%97%E8%A1%A8)
+                            """
+            if llm_provider == "oneapi":
+                if not llm_model_name:
+                    llm_model_name = (
+                        "claude-3-5-sonnet-20240620"  # 默认模型，可以根据需要调整
+                    )
+                with llm_helper:
+                    tips = """
+                        ##### OneAPI 配置说明
+                        - **API Key**: 填写您的 OneAPI 密钥
+                        - **Base Url**: 填写 OneAPI 的基础 URL
+                        - **Model Name**: 填写您要使用的模型名称，例如 claude-3-5-sonnet-20240620
+                        """
+
+            if llm_provider == "qwen":
+                if not llm_model_name:
+                    llm_model_name = "qwen-max"
+                with llm_helper:
+                    tips = """
+                            ##### 通义千问Qwen 配置说明
+                            - **API Key**: [点击到官网申请](https://dashscope.console.aliyun.com/apiKey)
+                            - **Base Url**: 留空
+                            - **Model Name**: 比如 qwen-max，[点击查看模型列表](https://help.aliyun.com/zh/dashscope/developer-reference/model-introduction#3ef6d0bcf91wy)
+                            """
+
+            if llm_provider == "g4f":
+                if not llm_model_name:
+                    llm_model_name = "gpt-3.5-turbo"
+                with llm_helper:
+                    tips = """
+                            ##### gpt4free 配置说明
+                            > [GitHub开源项目](https://github.com/xtekky/gpt4free)，可以免费使用GPT模型，但是**稳定性较差**
+                            - **API Key**: 随便填写，比如 123
+                            - **Base Url**: 留空
+                            - **Model Name**: 比如 gpt-3.5-turbo，[点击查看模型列表](https://github.com/xtekky/gpt4free/blob/main/g4f/models.py#L308)
+                            """
+            if llm_provider == "azure":
+                with llm_helper:
+                    tips = """
+                            ##### Azure 配置说明
+                            > [点击查看如何部署模型](https://learn.microsoft.com/zh-cn/azure/ai-services/openai/how-to/create-resource)
+                            - **API Key**: [点击到Azure后台创建](https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub/~/OpenAI)
+                            - **Base Url**: 留空
+                            - **Model Name**: 填写你实际的部署名
+                            """
+
+            if llm_provider == "gemini":
+                if not llm_model_name:
+                    llm_model_name = "gemini-1.0-pro"
+
+                with llm_helper:
+                    tips = """
+                            ##### Gemini 配置说明
+                            > 需要VPN开启全局流量模式
+                            - **API Key**: [点击到官网申请](https://ai.google.dev/)
+                            - **Base Url**: 留空
+                            - **Model Name**: 比如 gemini-1.0-pro
+                            """
+
+            if llm_provider == "deepseek":
+                if not llm_model_name:
+                    llm_model_name = "deepseek-chat"
+                if not llm_base_url:
+                    llm_base_url = "https://api.deepseek.com"
+                with llm_helper:
+                    tips = """
+                            ##### DeepSeek 配置说明
+                            - **API Key**: [点击到官网申请](https://platform.deepseek.com/api_keys)
+                            - **Base Url**: 固定为 https://api.deepseek.com
+                            - **Model Name**: 固定为 deepseek-chat
+                            """
+
+            if llm_provider == "modelscope":
+                if not llm_model_name:
+                    llm_model_name = "Qwen/Qwen3-32B"
+                if not llm_base_url:
+                    llm_base_url = "https://api-inference.modelscope.cn/v1/"
+                with llm_helper:
+                    tips = """
+                            ##### ModelScope 配置说明
+                            - **API Key**: [点击到官网申请](https://modelscope.cn/docs/model-service/API-Inference/intro)
+                            - **Base Url**: 固定为 https://api-inference.modelscope.cn/v1/
+                            - **Model Name**: 比如 Qwen/Qwen3-32B，[点击查看模型列表](https://modelscope.cn/models?filter=inference_type&page=1)
+                            """
+
+            if llm_provider == "ernie":
+                with llm_helper:
+                    tips = """
+                            ##### 百度文心一言 配置说明
+                            - **API Key**: [点击到官网申请](https://console.bce.baidu.com/qianfan/ais/console/applicationConsole/application)
+                            - **Secret Key**: [点击到官网申请](https://console.bce.baidu.com/qianfan/ais/console/applicationConsole/application)
+                            - **Base Url**: 填写 **请求地址** [点击查看文档](https://cloud.baidu.com/doc/WENXINWORKSHOP/s/jlil56u11#%E8%AF%B7%E6%B1%82%E8%AF%B4%E6%98%8E)
+                            """
+
+            if llm_provider == "pollinations":
+                if not llm_model_name:
+                    llm_model_name = "default"
+                with llm_helper:
+                    tips = """
+                            ##### Pollinations AI Configuration
+                            - **API Key**: Optional - Leave empty for public access
+                            - **Base Url**: Default is https://text.pollinations.ai/openai
+                            - **Model Name**: Use 'openai-fast' or specify a model name
+                            """
+
+            if tips and config.ui["language"] == "zh":
+                st.warning(
+                    "中国用户建议使用 **DeepSeek** 或 **Moonshot** 作为大模型提供商\n- 国内可直接访问，不需要VPN \n- 注册就送额度，基本够用"
+                )
+                st.info(tips)
+
+            st_llm_api_key = st.text_input(
+                tr("API Key"), value=llm_api_key, type="password"
+            )
+            st_llm_base_url = st.text_input(tr("Base Url"), value=llm_base_url)
+            st_llm_model_name = ""
+            if llm_provider != "ernie":
+                st_llm_model_name = st.text_input(
+                    tr("Model Name"),
+                    value=llm_model_name,
+                    key=f"{llm_provider}_model_name_input",
+                )
+                if st_llm_model_name:
+                    config.app[f"{llm_provider}_model_name"] = st_llm_model_name
+            else:
+                st_llm_model_name = None
+
+            if st_llm_api_key:
+                config.app[f"{llm_provider}_api_key"] = st_llm_api_key
+            if st_llm_base_url:
+                config.app[f"{llm_provider}_base_url"] = st_llm_base_url
+            if st_llm_model_name:
+                config.app[f"{llm_provider}_model_name"] = st_llm_model_name
+            if llm_provider == "ernie":
+                st_llm_secret_key = st.text_input(
+                    tr("Secret Key"), value=llm_secret_key, type="password"
+                )
+                config.app[f"{llm_provider}_secret_key"] = st_llm_secret_key
+
+            if llm_provider == "cloudflare":
+                st_llm_account_id = st.text_input(
+                    tr("Account ID"), value=llm_account_id
+                )
+                if st_llm_account_id:
+                    config.app[f"{llm_provider}_account_id"] = st_llm_account_id
+
+        # 右侧面板 - API 密钥设置
+        with right_config_panel:
+
+            def get_keys_from_config(cfg_key):
+                api_keys = config.app.get(cfg_key, [])
+                if isinstance(api_keys, str):
+                    api_keys = [api_keys]
+                api_key = ", ".join(api_keys)
+                return api_key
+
+            def save_keys_to_config(cfg_key, value):
+                value = value.replace(" ", "")
+                if value:
+                    # 同时支持中文逗号和英文逗号分割
+                    config.app[cfg_key] = [v.strip() for v in value.replace('，', ',').split(',') if v.strip()]
+
+            st.write(tr("Video Source Settings"))
+
+            pexels_api_key = get_keys_from_config("pexels_api_keys")
+            pexels_api_key = st.text_input(
+                tr("Pexels API Key"), value=pexels_api_key, type="password"
+            )
+            save_keys_to_config("pexels_api_keys", pexels_api_key)
+
+            pixabay_api_key = get_keys_from_config("pixabay_api_keys")
+            pixabay_api_key = st.text_input(
+                tr("Pixabay API Key"), value=pixabay_api_key, type="password"
+            )
+            save_keys_to_config("pixabay_api_keys", pixabay_api_key)
+
+
+
+llm_provider = config.app.get("llm_provider", "").lower()
+panel = st.columns(3)
+left_panel = panel[0]
+middle_panel = panel[1]
+right_panel = panel[2]
+
+params = VideoParams(video_subject="")
+uploaded_files = []
+
+with left_panel:
+    with st.expander(tr("Video Script Settings"), expanded=True):
+        # 使用列布局使输入框和按钮同排显示，并设置垂直居中对齐
+        col1, col2 = st.columns([4, 1], vertical_alignment="bottom")
+        with col1:
+            params.video_subject = st.text_input(
+                tr("Video Subject"),
+                value=st.session_state["video_subject"],
+                key="video_subject_input",
+            ).strip()
+            # 同步更新到session_state，确保Time Content with Keywords实时变化
+            st.session_state["video_subject"] = params.video_subject
+        
+        # 添加快捷按钮：动态填充当前时间的最新动态
+        with col2:
+            if st.button(tr("Fill with Current Time"), key="fill_time_button", use_container_width=True):
+                now = datetime.now()
+                # 根据当前时间选择时间段（凌晨：00:00-06:00，早间：06:00-12:00，中午：12:00-14:00，下午：14:00-18:00）
+                hour = now.hour
+                if 0 <= hour < 6:
+                    time_period = tr("凌晨")
+                elif 6 <= hour < 12:
+                    time_period = tr("早间")
+                elif 12 <= hour < 14:
+                    time_period = tr("中午")
+                elif 14 <= hour < 17:
+                    time_period = tr("下午")
+                else:
+                    time_period = tr("夜间")  # 18:00之后也归为下午
+                # 生成动态标题
+                dynamic_title = f"{now.year}年{now.month}月{now.day}日{time_period}\n最新消息"
+                # 更新会话状态和参数
+                st.session_state["video_subject"] = dynamic_title
+                params.video_subject = dynamic_title
+                # 重新运行以更新UI
+                st.rerun()
+
+        video_languages = [
+            (tr("Auto Detect"), ""),
+        ]
+        for code in support_locales:
+            video_languages.append((code, code))
+
+        # 使用列布局使语言选择框和AI生成按钮同排显示，并设置垂直居中对齐
+        col1, col2 = st.columns([4, 1], vertical_alignment="bottom")
+        with col1:
+            selected_index = st.selectbox(
+                tr("Script Language"),
+                index=0,
+                options=range(
+                    len(video_languages)
+                ),  # Use the index as the internal option value
+                format_func=lambda x: video_languages[x][
+                    0
+                ],  # The label is displayed to the user
+            )
+            params.video_language = video_languages[selected_index][1]
+
+        with col2:
+            if st.button(
+                tr("Generate Video Script and Keywords"), key="auto_generate_script", use_container_width=True
+            ):
+                with st.spinner(tr("Generating Video Script and Keywords")):
+                    script = llm.generate_script(
+                        video_subject=params.video_subject, language=params.video_language
+                    )
+                    # 日志输出生成的脚本
+                    logger.info(f"Generated script: {script}")
+
+                    # 将生成的script赋值给session_state，以便前端文本框显示
+                    st.session_state["video_script"] = script
+                    result = llm.generate_event_tags_terms(params.video_subject, script)
+                    if not result or not result.get("entries"):
+                        st.error(tr("Failed to generate event and keywords"))
+                    else:
+                        # 存储所有生成的条目
+                        st.session_state["generated_entries"] = result["entries"]
+        
+        # 新闻源选择和采集按钮
+        from app.services.crawl import NewsCrawler
+        
+        # 使用列布局使新闻源选择框和采集按钮同排显示
+        news_col1, news_col2 = st.columns([4, 1], vertical_alignment="bottom")
+        with news_col1:
+            news_sources = [
+                "环球网",
+                "北京日报",
+                "澎湃国际",
+                "澎湃新闻",
+                "界面新闻",
+                "新浪财经",
+                "搜狐财经",
+                "NBD每经网"
+            ]
+            selected_news_source = st.selectbox(
+                tr("News Source"),
+                options=news_sources,
+                index=0
+            )
+        
+        with news_col2:
+            # 初始化按钮文字状态
+            if "crawl_button_text" not in st.session_state:
+                st.session_state["crawl_button_text"] = tr("Crawl News")
+            
+            if st.button(
+                st.session_state["crawl_button_text"], key="crawl_news", use_container_width=True
+            ):
+                # 如果按钮文字是"Crawl Success"或"Crawl Failed"，点击后重置并重新爬取
+                if st.session_state["crawl_button_text"] in [tr("Success"), tr("Failed")]:
+                    # 重置按钮文字
+                    st.session_state["crawl_button_text"] = tr("Crawl News")
+                    # 触发重新渲染
+                    st.rerun()
+                else:
+                    # 更新按钮文字为"爬取中..."
+                    st.session_state["crawl_button_text"] = tr("Crawling...")
+                    # 触发重新渲染
+                    st.rerun()
+            
+            # 如果按钮文字是"爬取中..."，则执行爬取逻辑
+            if st.session_state["crawl_button_text"] == tr("Crawling..."):
+                try:
+                    # 初始化新闻采集器
+                    news_crawler = NewsCrawler()
+                    
+                    # 调用采集方法
+                    news_list = news_crawler.crawl_news(selected_news_source)
+                    
+                    if not news_list:
+                        # 更新按钮文字为"爬取失败"
+                        st.session_state["crawl_button_text"] = tr("Crawl Failed")
+                    else:
+                        # 将新闻整理成带数字序号的条目
+                        news_content = ""
+                        for i, news in enumerate(news_list[:30], 1):  # 只显示前30条
+                            time = news.get("time", "")
+                            title = news.get("title", "")
+                            description = news.get("description", "")
+                            
+                            # 构造条目内容
+                            # news_entry = f"{i}. {time}\n"
+                            # news_entry += f"{title}\n"
+                            news_entry = f"第{i}条. {title}\n"
+                            news_entry += f"{description}\n\n"
+                            
+                            news_content += news_entry
+                        
+                        # 将整理后的新闻内容赋值给session_state，以便前端文本框显示
+                        st.session_state["video_script"] = news_content
+                        # 更新按钮文字为"爬取成功"
+                        st.session_state["crawl_button_text"] = tr("Success")
+                        
+                except Exception as e:
+                    logger.error(f"Crawl news error: {e}")
+                    # 更新按钮文字为"爬取失败"
+                    st.session_state["crawl_button_text"] = tr("Failed")
+                
+                # 触发重新渲染以更新按钮文字
+                st.rerun()
+        params.video_script = st.text_area(
+            tr("Video Script"), value=st.session_state["video_script"], height=180
+        )
+        
+        # 添加大模型选择下拉框
+        col1, col2 = st.columns([1, 1], vertical_alignment="bottom")
+        with col1:
+            # 配置大模型选项
+            llm_options = ["qwen", "doubao", "deepseek", "modelscope"]
+            
+            # 获取当前配置的大模型
+            current_llm = config.app.get("llm_provider", "qwen").lower()
+            current_index = llm_options.index(current_llm) if current_llm in llm_options else 0
+            
+            # 创建下拉框
+            selected_llm = st.selectbox(
+                tr("LLM Model"),
+                options=llm_options,
+                index=current_index,
+                key="auto_llm_select"
+            )
+            
+            # 更新配置
+            if selected_llm != config.app.get("llm_provider", "qwen").lower():
+                config.app["llm_provider"] = selected_llm
+        
+        with col2:
+            if st.button(tr("Generate Video Keywords"), key="auto_generate_terms", use_container_width=True):
+                if not params.video_script:
+                    st.error(tr("Please Enter the Video Subject"))
+                    st.stop()
+
+                with st.spinner(tr("Generating Video Keywords")):
+                    result = llm.generate_event_tags_terms(params.video_subject, params.video_script)
+                    if not result or not result.get("entries"):
+                        # 标记生成失败
+                        st.session_state["generate_failed"] = True
+                    else:
+                        # 存储所有生成的条目
+                        st.session_state["generated_entries"] = result["entries"]
+                        st.session_state["generate_failed"] = False
+
+        # 显示生成失败的错误提示
+        if "generate_failed" in st.session_state and st.session_state["generate_failed"]:
+            st.error(tr("Failed to generate event and keywords"))
+
+        # 初始化生成的条目列表（如果不存在）
+        if "generated_entries" not in st.session_state:
+            st.session_state["generated_entries"] = []
+            
+        # 创建一个JSON对象来存储所有生成的数据条目
+        params.video_entries = st.session_state["generated_entries"]
+        generated_data = {
+            "entries": st.session_state["generated_entries"]
+        }
+        
+        # 将JSON对象格式化并显示在一个文本区域中
+        formatted_json = json.dumps(generated_data, ensure_ascii=False, indent=2)
+        json_input = st.text_area(
+            tr("Generated Video Data (JSON Format)"),
+            value=formatted_json,
+            height=250,
+            help=tr("Formatted JSON data containing video event and keywords")
+        )
+
+with middle_panel:
+    with st.expander(tr("Video Settings"), expanded=False):
+        video_concat_modes = [
+            (tr("Sequential"), "sequential"),
+            (tr("Random"), "random"),
+        ]
+        video_sources = [
+            (tr("本地索引"), "local_index"),
+        ]
+
+        saved_video_source_name = config.app.get("video_source", "local_index")
+        saved_video_source_index = 0  # 只有一个选项，索引固定为0
+
+        selected_index = st.selectbox(
+            tr("Video Source"),
+            options=range(len(video_sources)),
+            format_func=lambda x: video_sources[x][0],
+            index=saved_video_source_index,
+        )
+        params.video_source = video_sources[selected_index][1]
+        config.app["video_source"] = params.video_source
+
+        if params.video_source == "local":
+            uploaded_files = st.file_uploader(
+                "Upload Local Files",
+                type=["mp4", "mov", "avi", "flv", "mkv", "jpg", "jpeg", "png"],
+                accept_multiple_files=True,
+            )
+
+        # 视频获取方式设置
+        fetch_methods = [
+            (tr("Random"), "random"),
+            (tr("Latest"), "latest"),
+        ]
+        saved_fetch_method = config.app.get("fetch_method", "random")
+        fetch_method_values = [v[1] for v in fetch_methods]
+        if saved_fetch_method not in fetch_method_values:
+            saved_fetch_method = "random"
+        saved_fetch_method_index = fetch_method_values.index(saved_fetch_method)
+
+        selected_index = st.selectbox(
+            tr("Video Fetch Method"),
+            options=range(len(fetch_methods)),
+            format_func=lambda x: fetch_methods[x][0],
+            index=saved_fetch_method_index,
+        )
+        params.fetch_method = fetch_methods[selected_index][1]
+        config.app["fetch_method"] = params.fetch_method
+
+        selected_index = st.selectbox(
+            tr("Video Concat Mode"),
+            index=0,
+            options=range(
+                len(video_concat_modes)
+            ),  # Use the index as the internal option value
+            format_func=lambda x: video_concat_modes[x][
+                0
+            ],  # The label is displayed to the user
+        )
+        params.video_concat_mode = VideoConcatMode(
+            video_concat_modes[selected_index][1]
+        )
+
+        # 视频转场模式
+        video_transition_modes = [
+            (tr("None"), VideoTransitionMode.none.value),
+            (tr("Shuffle"), VideoTransitionMode.shuffle.value),
+            (tr("FadeIn"), VideoTransitionMode.fade_in.value),
+            (tr("FadeOut"), VideoTransitionMode.fade_out.value),
+            (tr("SlideIn"), VideoTransitionMode.slide_in.value),
+            (tr("SlideOut"), VideoTransitionMode.slide_out.value),
+        ]
+        selected_index = st.selectbox(
+            tr("Video Transition Mode"),
+            options=range(len(video_transition_modes)),
+            format_func=lambda x: video_transition_modes[x][0],
+            index=0,
+        )
+        params.video_transition_mode = VideoTransitionMode(
+            video_transition_modes[selected_index][1]
+        )
+
+        video_aspect_ratios = [
+            (tr("Portrait"), VideoAspect.portrait.value),
+            (tr("Landscape"), VideoAspect.landscape.value),
+        ]
+        selected_index = st.selectbox(
+            tr("Video Ratio"),
+            options=range(
+                len(video_aspect_ratios)
+            ),  # Use the index as the internal option value
+            format_func=lambda x: video_aspect_ratios[x][
+                0
+            ],  # The label is displayed to the user
+        )
+        params.video_aspect = VideoAspect(video_aspect_ratios[selected_index][1])
+
+        params.video_clip_duration = st.selectbox(
+            tr("Clip Duration"), options=[2, 3, 4, 5, 6, 7, 8, 9, 10], index=2
+        )
+        # 设置视频切片数量
+        params.slice_count = st.number_input(
+            tr("Number of Slices"),
+            min_value=0,
+            value=0,
+            step=1,
+            help=tr("Set the number of video slices to use. 0 means use all available slices.")
+        )
+        params.video_count = st.selectbox(
+            tr("Number of Videos Generated Simultaneously"),
+            options=[1, 2, 3, 4, 5],
+            index=0,
+        )
+        
+        # 背景类型选择
+        background_types = [
+            (tr("Default Background"), "default"),
+            (tr("Custom Image"), "custom_image"),
+            (tr("Custom Video"), "custom_video"),
+        ]
+        
+        # 获取保存的背景类型
+        saved_background_type = config.ui.get("background_type", "default")
+        selected_type_index = next((i for i, (_, val) in enumerate(background_types) if val == saved_background_type), 0)
+        
+        selected_index = st.selectbox(
+            tr("Background Type"),
+            index=selected_type_index,
+            options=range(len(background_types)),
+            format_func=lambda x: background_types[x][0],
+        )
+        
+        params.background_type = background_types[selected_index][1]
+        config.ui["background_type"] = params.background_type
+        
+        # 根据选择的背景类型显示文件选择器
+        if params.background_type != "default":
+            # 设置文件类型过滤器
+            if params.background_type == "custom_image":
+                file_types = ["jpg", "jpeg", "png"]
+                accept_types = {
+                    "image/jpeg": ["jpg", "jpeg"],
+                    "image/png": ["png"]
+                }
+            else:
+                file_types = ["mp4", "mov", "avi", "flv", "mkv"]
+                accept_types = {
+                    "video/mp4": ["mp4"],
+                    "video/quicktime": ["mov"],
+                    "video/x-msvideo": ["avi"],
+                    "video/x-flv": ["flv"],
+                    "video/x-matroska": ["mkv"]
+                }
+            
+            # 使用st.file_uploader实现文件选择功能，并通过Session State保存
+            uploaded_file = st.file_uploader(
+                tr("Background File"),
+                type=file_types,
+                accept_multiple_files=False,
+                help=tr("Please select a background image/video file"),
+                key="background_file_uploader"
+            )
+            
+            # 初始化Session State
+            if "uploaded_background_file" not in st.session_state:
+                st.session_state["uploaded_background_file"] = None
+            if "background_file_path" not in st.session_state:
+                st.session_state["background_file_path"] = ""
+            
+            # 如果用户选择了新文件，更新Session State
+            if uploaded_file is not None:
+                st.session_state["uploaded_background_file"] = uploaded_file
+            
+            # 使用Session State中的文件
+            uploaded_file = st.session_state["uploaded_background_file"]
+            
+            if uploaded_file is not None:
+                # 创建临时目录保存上传的文件
+                temp_dir = os.path.join("storage", "temp", "backgrounds")
+                os.makedirs(temp_dir, exist_ok=True)
+                
+                # 保存上传的文件到临时目录
+                background_file_path = os.path.join(temp_dir, uploaded_file.name)
+                with open(background_file_path, "wb") as f:
+                    f.write(uploaded_file.getbuffer())
+                
+                st.success(tr(f"Background file selected: {uploaded_file.name}"))
+                params.background_file = background_file_path
+                config.ui["background_file"] = background_file_path
+                # 更新Session State中的文件路径
+                st.session_state["background_file_path"] = background_file_path
+            else:
+                # 检查Session State中是否有保存的文件路径
+                session_background_file = st.session_state["background_file_path"]
+                
+                if session_background_file and os.path.exists(session_background_file):
+                    st.info(tr(f"Using saved background file: {os.path.basename(session_background_file)}"))
+                    params.background_file = session_background_file
+                    config.ui["background_file"] = session_background_file
+                else:
+                    # 如果Session State中没有，使用配置中保存的路径
+                    saved_background_file = config.ui.get("background_file", "")
+                    if saved_background_file and os.path.exists(saved_background_file):
+                        st.info(tr(f"Using saved background file: {os.path.basename(saved_background_file)}"))
+                        params.background_file = saved_background_file
+                        st.session_state["background_file_path"] = saved_background_file
+                    else:
+                        params.background_file = ""
+                        config.ui["background_file"] = ""
+                        st.session_state["background_file_path"] = ""
+        else:
+            params.background_file = ""
+            config.ui["background_file"] = ""
+        
+        # 背景模糊效果设置
+        saved_background_blur = config.ui.get("background_blur", 0.0)
+        background_blur = st.slider(
+            tr("Background Blur"),
+            min_value=0.0,
+            max_value=10.0,
+            value=saved_background_blur,
+            step=0.1,
+            help=tr("Adjust the blur intensity of the background. 0 means no blur.")
+        )
+        params.background_blur = background_blur
+        config.ui["background_blur"] = background_blur
+
+
+    with st.expander(tr("Audio Settings"), expanded=False):
+
+        # 添加TTS服务器选择下拉框
+        tts_servers = [
+            ("azure-tts-v1", "Azure TTS V1"),
+            ("azure-tts-v2", "Azure TTS V2"),
+            ("siliconflow", "SiliconFlow TTS"),
+            ("gemini-tts", "Google Gemini TTS"),
+        ]
+
+        # 获取保存的TTS服务器，默认为v1
+        saved_tts_server = config.ui.get("tts_server", "azure-tts-v1")
+        saved_tts_server_index = 0
+        for i, (server_value, _) in enumerate(tts_servers):
+            if server_value == saved_tts_server:
+                saved_tts_server_index = i
+                break
+
+        selected_tts_server_index = st.selectbox(
+            tr("TTS Servers"),
+            options=range(len(tts_servers)),
+            format_func=lambda x: tts_servers[x][1],
+            index=saved_tts_server_index,
+        )
+
+        selected_tts_server = tts_servers[selected_tts_server_index][0]
+        config.ui["tts_server"] = selected_tts_server
+
+        # 根据选择的TTS服务器获取声音列表
+        filtered_voices = []
+
+        if selected_tts_server == "siliconflow":
+            # 获取硅基流动的声音列表
+            filtered_voices = voice.get_siliconflow_voices()
+        elif selected_tts_server == "gemini-tts":
+            # 获取Gemini TTS的声音列表
+            filtered_voices = voice.get_gemini_voices()
+        else:
+            # 获取Azure的声音列表
+            all_voices = voice.get_all_azure_voices(filter_locals=None)
+
+            # 根据选择的TTS服务器筛选声音
+            for v in all_voices:
+                if selected_tts_server == "azure-tts-v2":
+                    # V2版本的声音名称中包含"v2"
+                    if "V2" in v:
+                        filtered_voices.append(v)
+                else:
+                    # V1版本的声音名称中不包含"v2"
+                    if "V2" not in v:
+                        filtered_voices.append(v)
+
+        friendly_names = {
+            v: v.replace("Female", tr("Female"))
+            .replace("Male", tr("Male"))
+            .replace("Neural", "")
+            for v in filtered_voices
+        }
+
+        saved_voice_name = config.ui.get("voice_name", "")
+        saved_voice_name_index = 0
+
+        # 检查保存的声音是否在当前筛选的声音列表中
+        if saved_voice_name in friendly_names:
+            saved_voice_name_index = list(friendly_names.keys()).index(saved_voice_name)
+        else:
+            # 如果不在，则根据当前UI语言选择一个默认声音
+            for i, v in enumerate(filtered_voices):
+                if v.lower().startswith(st.session_state["ui_language"].lower()):
+                    saved_voice_name_index = i
+                    break
+
+        # 如果没有找到匹配的声音，使用第一个声音
+        if saved_voice_name_index >= len(friendly_names) and friendly_names:
+            saved_voice_name_index = 0
+
+        # 确保有声音可选
+        if friendly_names:
+            selected_friendly_name = st.selectbox(
+                tr("Speech Synthesis"),
+                options=list(friendly_names.values()),
+                index=min(saved_voice_name_index, len(friendly_names) - 1)
+                if friendly_names
+                else 0,
+            )
+
+            voice_name = list(friendly_names.keys())[
+                list(friendly_names.values()).index(selected_friendly_name)
+            ]
+            params.voice_name = voice_name
+            config.ui["voice_name"] = voice_name
+        else:
+            # 如果没有声音可选，显示提示信息
+            st.warning(
+                tr(
+                    "No voices available for the selected TTS server. Please select another server."
+                )
+            )
+            params.voice_name = ""
+            config.ui["voice_name"] = ""
+
+        # 只有在有声音可选时才显示试听按钮
+        if friendly_names and st.button(tr("Play Voice")):
+            play_content = params.video_subject
+            if not play_content:
+                play_content = params.video_script
+            if not play_content:
+                play_content = tr("Voice Example")
+            with st.spinner(tr("Synthesizing Voice")):
+                temp_dir = utils.storage_dir("temp", create=True)
+                audio_file = os.path.join(temp_dir, f"tmp-voice-{str(uuid4())}.mp3")
+                sub_maker = voice.tts(
+                    text=play_content,
+                    voice_name=voice_name,
+                    voice_rate=params.voice_rate,
+                    voice_file=audio_file,
+                    voice_volume=params.voice_volume,
+                )
+                # if the voice file generation failed, try again with a default content.
+                if not sub_maker:
+                    play_content = "This is a example voice. if you hear this, the voice synthesis failed with the original content."
+                    sub_maker = voice.tts(
+                        text=play_content,
+                        voice_name=voice_name,
+                        voice_rate=params.voice_rate,
+                        voice_file=audio_file,
+                        voice_volume=params.voice_volume,
+                    )
+
+                if sub_maker and os.path.exists(audio_file):
+                    st.audio(audio_file, format="audio/mp3")
+                    if os.path.exists(audio_file):
+                        os.remove(audio_file)
+
+        # 当选择V2版本或者声音是V2声音时，显示服务区域和API key输入框
+        if selected_tts_server == "azure-tts-v2" or (
+            voice_name and voice.is_azure_v2_voice(voice_name)
+        ):
+            saved_azure_speech_region = config.azure.get("speech_region", "")
+            saved_azure_speech_key = config.azure.get("speech_key", "")
+            azure_speech_region = st.text_input(
+                tr("Speech Region"),
+                value=saved_azure_speech_region,
+                key="azure_speech_region_input",
+            )
+            azure_speech_key = st.text_input(
+                tr("Speech Key"),
+                value=saved_azure_speech_key,
+                type="password",
+                key="azure_speech_key_input",
+            )
+            config.azure["speech_region"] = azure_speech_region
+            config.azure["speech_key"] = azure_speech_key
+
+        # 当选择硅基流动时，显示API key输入框和说明信息
+        if selected_tts_server == "siliconflow" or (
+            voice_name and voice.is_siliconflow_voice(voice_name)
+        ):
+            saved_siliconflow_api_key = config.siliconflow.get("api_key", "")
+
+            siliconflow_api_key = st.text_input(
+                tr("SiliconFlow API Key"),
+                value=saved_siliconflow_api_key,
+                type="password",
+                key="siliconflow_api_key_input",
+            )
+
+            # 显示硅基流动的说明信息
+            st.info(
+                tr("SiliconFlow TTS Settings")
+                + ":\n"
+                + "- "
+                + tr("Speed: Range [0.25, 4.0], default is 1.0")
+                + "\n"
+                + "- "
+                + tr("Volume: Uses Speech Volume setting, default 1.0 maps to gain 0")
+            )
+
+            config.siliconflow["api_key"] = siliconflow_api_key
+
+        params.voice_volume = st.selectbox(
+            tr("Speech Volume"),
+            options=[0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0, 5.0],
+            index=2,
+        )
+
+        params.voice_rate = st.selectbox(
+            tr("Speech Rate"),
+            options=[0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.8, 2.0],
+            index=6,
+        )
+
+        bgm_options = [
+            (tr("No Background Music"), ""),
+            (tr("Random Background Music"), "random"),
+            (tr("Custom Background Music"), "custom"),
+        ]
+        selected_index = st.selectbox(
+            tr("Background Music"),
+            index=1,
+            options=range(
+                len(bgm_options)
+            ),  # Use the index as the internal option value
+            format_func=lambda x: bgm_options[x][
+                0
+            ],  # The label is displayed to the user
+        )
+        # Get the selected background music type
+        params.bgm_type = bgm_options[selected_index][1]
+
+        # Show or hide components based on the selection
+        if params.bgm_type == "custom":
+            custom_bgm_file = st.text_input(
+                tr("Custom Background Music File"), key="custom_bgm_file_input"
+            )
+            if custom_bgm_file and os.path.exists(custom_bgm_file):
+                params.bgm_file = custom_bgm_file
+                # st.write(f":red[已选择自定义背景音乐]：**{custom_bgm_file}**")
+        params.bgm_volume = st.selectbox(
+            tr("Background Music Volume"),
+            options=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+            index=2,
+        )
+    
+    # 字幕设置
+    with st.expander(tr("Subtitle Settings"), expanded=False):
+        params.subtitle_enabled = st.checkbox(tr("Enable Subtitles"), value=True)
+        font_names = get_all_fonts()
+        saved_font_name = config.ui.get("font_name", "MicrosoftYaHeiBold.ttc")
+        saved_font_name_index = 0
+        if saved_font_name in font_names:
+            saved_font_name_index = font_names.index(saved_font_name)
+        params.font_name = st.selectbox(
+            tr("Font"), font_names, index=saved_font_name_index
+        )
+        config.ui["font_name"] = params.font_name
+
+        subtitle_positions = [
+            (tr("Top"), "top"),
+            (tr("Center"), "center"),
+            (tr("Bottom"), "bottom"),
+            (tr("Custom"), "custom"),
+        ]
+        selected_index = st.selectbox(
+            tr("Position"),
+            index=3,
+            options=range(len(subtitle_positions)),
+            format_func=lambda x: subtitle_positions[x][0],
+        )
+        params.subtitle_position = subtitle_positions[selected_index][1]
+
+        if params.subtitle_position == "custom":
+            custom_position = st.text_input(
+                tr("Custom Position (% from top)"),
+                value="75.0",
+                key="custom_position_input",
+            )
+            try:
+                params.custom_position = float(custom_position)
+                if params.custom_position < 0 or params.custom_position > 100:
+                    st.error(tr("Please enter a value between 0 and 100"))
+            except ValueError:
+                st.error(tr("Please enter a valid number"))
+
+        font_cols = st.columns([0.3, 0.7])
+        with font_cols[0]:
+            saved_text_fore_color = config.ui.get("text_fore_color", "#FFFFFF")
+            params.text_fore_color = st.color_picker(
+                tr("Font Color"), saved_text_fore_color
+            )
+            config.ui["text_fore_color"] = params.text_fore_color
+
+        with font_cols[1]:
+            saved_font_size = config.ui.get("font_size", 60)
+            params.font_size = st.slider(tr("Font Size"), 30, 100, saved_font_size)
+            config.ui["font_size"] = params.font_size
+
+        stroke_cols = st.columns([0.3, 0.7])
+        with stroke_cols[0]:
+            params.stroke_color = st.color_picker(tr("Stroke Color"), "#000000")
+        with stroke_cols[1]:
+            params.stroke_width = st.slider(tr("Stroke Width"), 0.0, 10.0, 1.5)
+    
+    # 视频标题设置
+    with st.expander(tr("Video Title Settings"), expanded=True):
+        title_cols = st.columns([0.3, 0.7])
+        with title_cols[0]:
+            saved_title_color = config.ui.get("title_color", "#FFFFFF")
+            params.title_color = st.color_picker(
+                tr("Title Color"), saved_title_color
+            )
+            config.ui["title_color"] = params.title_color
+
+        with title_cols[1]:
+            saved_title_font_size = config.ui.get("title_font_size", 80)
+            params.title_font_size = st.slider(tr("Title Font Size"), 40, 120, saved_title_font_size)
+            config.ui["title_font_size"] = params.title_font_size
+        
+        # 标题行高设置
+        saved_title_line_height = config.ui.get("title_line_height_factor", 1.4)
+        params.title_line_height_factor = st.slider(tr("Title Line Height"), 1.0, 2.0, saved_title_line_height, 0.1)
+        config.ui["title_line_height_factor"] = params.title_line_height_factor
+        
+        # 标题消失时间设置
+        saved_title_duration = config.ui.get("title_duration_adjustment", 0.5)
+        params.title_duration_adjustment = st.slider(tr("Title Fadeout Duration (seconds)"), 0.0, 5.0, saved_title_duration, 0.1)
+        config.ui["title_duration_adjustment"] = params.title_duration_adjustment
+        
+        # 标题顶部距离设置
+        saved_title_top_margin = config.ui.get("title_top_margin", 0.15)
+        params.title_top_margin = st.slider(tr("Title Top Margin"), 0.0, 0.5, saved_title_top_margin, 0.05)
+        config.ui["title_top_margin"] = params.title_top_margin
+    
+    # API Key管理功能
+    with st.expander(tr("API Key Management"), expanded=False):
+        st.subheader(tr("Manage Pexels and Pixabay API Keys"))
+
+        col1, col2 = st.tabs(["Pexels API Keys", "Pixabay API Keys"])
+
+        with col1:
+            st.subheader("Pexels API Keys")
+            if config.app["pexels_api_keys"]:
+                st.write(tr("Current Keys:"))
+                for key in config.app["pexels_api_keys"]:
+                    st.code(key)
+            else:
+                st.info(tr("No Pexels API Keys currently"))
+
+            new_key = st.text_input(tr("Add Pexels API Key"), key="pexels_new_key")
+            if st.button(tr("Add Pexels API Key")):
+                if new_key and new_key not in config.app["pexels_api_keys"]:
+                    config.app["pexels_api_keys"].append(new_key)
+                    config.save_config()
+                    st.success(tr("Pexels API Key added successfully"))
+                elif new_key in config.app["pexels_api_keys"]:
+                    st.warning(tr("This API Key already exists"))
+                else:
+                    st.error(tr("Please enter a valid API Key"))
+
+            if config.app["pexels_api_keys"]:
+                delete_key = st.selectbox(
+                    tr("Select Pexels API Key to delete"), config.app["pexels_api_keys"], key="pexels_delete_key"
+                )
+                if st.button(tr("Delete Selected Pexels API Key")):
+                    config.app["pexels_api_keys"].remove(delete_key)
+                    config.save_config()
+                    st.success(tr("Pexels API Key deleted successfully"))
+
+        with col2:
+            st.subheader("Pixabay API Keys")
+
+with right_panel:
+    with st.expander(tr("Log Output"), expanded=True):
+        # 设置日志输出区域的最大高度和滚动条
+        st.markdown("<style>.stCodeBlock, .stCode{max-height:600px;overflow-y:auto;}</style>", unsafe_allow_html=True)
+        # 在Log Output面板内创建一个日志占位符
+        st.session_state["log_placeholder"] = st.empty()
+        # 初始化显示内容
+        st.session_state["log_placeholder"].code(tr("Log output will be displayed here..."))
+    
+    # 添加新的文本区域，显示填充时间按钮获取的值并添加关键词
+    with st.expander(tr("Time Content with Keywords"), expanded=True):
+        # 获取填充时间按钮生成的内容，它存储在video_subject中
+        # 获取填充时间按钮生成的内容
+        video_subject = st.session_state.get("video_subject", "")
+        
+        # 添加指定的关键词
+        keywords = " #国际新闻 #国际局势 #热点新闻事件 #全球看点 #国际事件 #大国博弈"
+        
+        # 创建新的字符串副本，避免影响原始数据
+        # 注意：Python字符串是不可变的，操作会创建新对象
+        full_content = (video_subject + keywords).replace("\n", "")
+        
+        # 创建文本区域显示完整内容
+        st.text_area(
+            tr("Title"),
+            label_visibility="hidden",
+            value=full_content, 
+            height=100,
+            key="time_content_with_keywords",
+            disabled=False
+        )
+
+# 初始化按钮状态
+if "generating" not in st.session_state:
+    st.session_state["generating"] = False
+
+# 创建生成视频按钮，根据generating状态设置是否禁用
+start_button = st.button(tr("Generate Video"), use_container_width=True, type="primary", disabled=st.session_state["generating"])
+if start_button:
+    # 设置按钮为禁用状态
+    st.session_state["generating"] = True
+
+    config.save_config()
+    # 使用当前日期具体到秒生成task_id
+    task_id = datetime.now().strftime("%Y%m%d%H%M%S")
+    if not params.video_subject and not params.video_script:
+        st.error(tr("Video Script and Subject Cannot Both Be Empty"))
+        # 恢复按钮状态
+        st.session_state["generating"] = False
+        st.stop()
+
+    # 初始化日志记录列表到session_state中
+    if "log_records" not in st.session_state:
+        st.session_state["log_records"] = []
+    else:
+        # 清空之前的日志记录
+        st.session_state["log_records"] = []
+
+    def log_received(msg):
+        if config.ui["hide_log"]:
+            return
+        # 将日志记录添加到session_state的开头，让最新消息在最上面
+        st.session_state["log_records"].insert(0, msg)
+        # 使用placeholder实时更新日志显示
+        if "log_placeholder" in st.session_state:
+            log_content = "\n".join(st.session_state["log_records"])
+            st.session_state["log_placeholder"].code(log_content)
+
+    logger.add(log_received)
+
+    st.toast(tr("Generating Video"))
+    logger.info(tr("Start Generating Video"))
+    logger.info(utils.to_json(params))
+
+    try:
+        result = tm.start(task_id=task_id, params=params)
+        if not result or "videos" not in result:
+            st.error(tr("Video Generation Failed"))
+            logger.error(tr("Video Generation Failed"))
+        else:
+            video_files = result.get("videos", [])
+            st.success(tr("Video Generation Completed"))
+            try:
+                if video_files:
+                    player_cols = st.columns(len(video_files) * 2 + 1)
+                    for i, url in enumerate(video_files):
+                        player_cols[i * 2 + 1].video(url)
+            except Exception:
+                pass
+
+            open_task_folder(task_id)
+            logger.info(tr("Video Generation Completed"))
+            
+            # 自动发布功能
+            with st.expander(tr("Auto Publish Settings"), expanded=False):
+                st.write(tr("Publish to multiple platforms"))
+                
+                # 平台选择
+                platforms = st.multiselect(
+                    tr("Select Platforms"),
+                    options=["kuaishou", "douyin", "weixin", "toutiao", "bilibili"],
+                    format_func=lambda x: {
+                        "kuaishou": tr("Kuaishou"),
+                        "douyin": tr("Douyin"),
+                        "weixin": tr("Weixin Video Channel"),
+                        "toutiao": tr("Toutiao"),
+                        "bilibili": tr("Bilibili")
+                    }[x],
+                    help=tr("Select platforms to publish the video")
+                )
+                
+                # 发布方式选择
+                publish_mode = st.radio(
+                    tr("Publish Mode"),
+                    options=["simple", "auto"],
+                    format_func=lambda x: tr("Simple Mode (Open Browser Tabs)") if x == "simple" else tr("Auto Mode (Playwright)"),
+                    help=tr("Simple Mode: Just open platform tabs\nAuto Mode: Try to auto-upload (requires Playwright)")
+                )
+                
+                # 发布按钮
+                if st.button(tr("Start Auto Publish"), use_container_width=True, type="secondary"):
+                    if not platforms:
+                        st.warning(tr("Please select at least one platform"))
+                    else:
+                        from app.services import publish
+                        with st.spinner(tr("Starting Auto Publish...")):
+                            success = publish.publish_videos(
+                                task_id=task_id,
+                                publish_result=result,
+                                platforms=platforms,
+                                use_playwright=(publish_mode == "auto")
+                            )
+                            if success:
+                                st.success(tr("Auto Publish Process Started Successfully"))
+                            else:
+                                st.error(tr("Auto Publish Failed"))
+    except Exception as e:
+        # 输出异常追踪信息
+        import traceback
+        traceback.print_exc()
+
+        st.error(tr(f"Video Generation Error: {str(e)}"))
+        logger.error(tr(f"Video Generation Error: {str(e)}"))
+    finally:
+        # 无论成功或异常，都恢复按钮状态
+        st.session_state["generating"] = False
+
+config.save_config()
